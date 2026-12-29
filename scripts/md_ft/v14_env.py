@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import mujoco_warp as mjwarp
@@ -332,6 +332,78 @@ def progress(env, command_name: str = "twist", min_speed: float = 0.05,
     return torch.where(speed > min_speed, share, torch.zeros_like(share))
 
 
+def yaw_progress(env, command_name: str = "twist", min_ang: float = 0.15,
+                 asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
+    """Linear share of commanded yaw rate achieved in the commanded direction, clipped to [-1, 1]; 0 for small |wz| commands."""
+    asset = env.scene[asset_cfg.name]
+    cmd_z = env.command_manager.get_command(command_name)[:, 2]
+    wz = asset.data.root_link_ang_vel_b[:, 2]
+    sign = torch.sign(cmd_z)
+    share = torch.clamp((wz * sign) / torch.clamp(cmd_z.abs(), min=min_ang), -1.0, 1.0)
+    return torch.where(cmd_z.abs() > min_ang, share, torch.zeros_like(share))
+
+
+class OmniVelocityCommand(microduck_mdp.VelocityCommandCommandOnly):
+    """Velocity command with explicit non-overlapping buckets for pure turn-in-place, pure lateral strafe, and pure backward."""
+
+    def _resample_command(self, env_ids: torch.Tensor) -> None:
+        super(microduck_mdp.VelocityCommandCommandOnly, self)._resample_command(env_ids)
+        if len(env_ids) == 0:
+            return
+        active = env_ids[~self.is_standing_env[env_ids]]
+        if len(active) == 0:
+            return
+        p_turn = float(getattr(self.cfg, "rel_turn_in_place_envs", 0.0))
+        p_strafe = float(getattr(self.cfg, "rel_pure_strafe_envs", 0.0))
+        p_back = float(getattr(self.cfg, "rel_pure_back_envs", 0.0))
+        if p_turn + p_strafe + p_back <= 0.0:
+            return
+        u = torch.rand(len(active), device=self.device)
+        lo_frac = float(getattr(self.cfg, "turn_in_place_min_frac", 0.35))
+
+        turn_ids = active[u < p_turn]
+        if len(turn_ids) > 0:
+            lo, hi = self.cfg.ranges.ang_vel_z
+            maxr = max(abs(lo), abs(hi))
+            if maxr > 0.0:
+                sign = torch.where(torch.rand(len(turn_ids), device=self.device) < 0.5, -1.0, 1.0)
+                mag = torch.empty(len(turn_ids), device=self.device).uniform_(lo_frac * maxr, maxr)
+                self.vel_command_b[turn_ids, 0] = 0.0
+                self.vel_command_b[turn_ids, 1] = 0.0
+                self.vel_command_b[turn_ids, 2] = sign * mag
+
+        strafe_ids = active[(u >= p_turn) & (u < p_turn + p_strafe)]
+        if len(strafe_ids) > 0:
+            lo, hi = self.cfg.ranges.lin_vel_y
+            maxr = max(abs(lo), abs(hi))
+            if maxr > 0.0:
+                sign = torch.where(torch.rand(len(strafe_ids), device=self.device) < 0.5, -1.0, 1.0)
+                mag = torch.empty(len(strafe_ids), device=self.device).uniform_(lo_frac * maxr, maxr)
+                self.vel_command_b[strafe_ids, 0] = 0.0
+                self.vel_command_b[strafe_ids, 1] = sign * mag
+                self.vel_command_b[strafe_ids, 2] = 0.0
+
+        back_ids = active[(u >= p_turn + p_strafe) & (u < p_turn + p_strafe + p_back)]
+        if len(back_ids) > 0:
+            lo, _ = self.cfg.ranges.lin_vel_x
+            if lo < 0.0:
+                mag = torch.empty(len(back_ids), device=self.device).uniform_(lo_frac * abs(lo), abs(lo))
+                self.vel_command_b[back_ids, 0] = -mag
+                self.vel_command_b[back_ids, 1] = 0.0
+                self.vel_command_b[back_ids, 2] = 0.0
+
+        self.vel_command_w[active] = self.vel_command_b[active]
+
+
+@dataclass(kw_only=True)
+class OmniVelocityCommandCfg(microduck_mdp.VelocityCommandCommandOnlyCfg):
+    rel_pure_strafe_envs: float = 0.0
+    rel_pure_back_envs: float = 0.0
+
+    def build(self, env):
+        return OmniVelocityCommand(self, env)
+
+
 DRIVE_RANGE_SCALE = 0.95   # scripts/run_biped.model_joints: the firmware's drive range is the model's joint range x 0.95
 
 
@@ -390,8 +462,12 @@ def make_v14_env_cfg(play: bool = False, with_play_joints: bool = True, air_min:
                      tilt_roll: float = 0.0, tilt_rate: float = 0.0, gyro_split: float | None = None,
                      anchor: Path | None = None, anchor_weight: tuple[float, float] = (1.0, 0.2),
                      anchor_steps: int = 1, pitch_weight: float = 0.0, pitch_std: float = 0.1,
-                     lin_weight: float | None = None, progress_weight: float = 0.0,
-                     cmd_x: tuple[float, float] | None = None, base=None, sit_collisions: bool = False,
+                     lin_weight: float | None = None, ang_weight: float | None = None,
+                     progress_weight: float = 0.0, yaw_progress_weight: float = 0.0,
+                     cmd_x: tuple[float, float] | None = None, cmd_y: tuple[float, float] | None = None,
+                     cmd_z: tuple[float, float] | None = None, turn_frac: float | None = None,
+                     strafe_frac: float = 0.0, back_frac: float = 0.0, hip_roll_std: float | None = None,
+                     base=None, sit_collisions: bool = False,
                      min_trunk_z: float | None = None, neck_std: float = 0.5, head_mass: tuple[float, float] | None = None,
                      head_com: float = 0.0, air_max: float | None = None,
                      foot_height: float | None = None) -> ManagerBasedRlEnvCfg:
@@ -426,8 +502,15 @@ def make_v14_env_cfg(play: bool = False, with_play_joints: bool = True, air_min:
     r["track_linear_velocity"].params["std"] = math.sqrt(lin_var)
     if lin_weight is not None:
         r["track_linear_velocity"].weight = lin_weight
+    if ang_weight is not None:
+        r["track_angular_velocity"].weight = ang_weight
+    if hip_roll_std is not None:
+        r["pose"].params["std_walking"] = {**r["pose"].params["std_walking"], r".*hip_roll.*": hip_roll_std}
+        r["pose"].params["std_running"] = {**r["pose"].params["std_running"], r".*hip_roll.*": hip_roll_std}
     if progress_weight > 0.0:
         r["progress"] = RewardTermCfg(func=progress, weight=progress_weight, params={"command_name": "twist"})
+    if yaw_progress_weight > 0.0:
+        r["yaw_progress"] = RewardTermCfg(func=yaw_progress, weight=yaw_progress_weight, params={"command_name": "twist"})
     r["air_time"].weight = air_weight
     r["air_time"].params["threshold_min"] = air_min
     if air_max is not None:
@@ -446,7 +529,15 @@ def make_v14_env_cfg(play: bool = False, with_play_joints: bool = True, air_min:
     for name in ("head_pose", "body_pose"):
         cfg.commands.pop(name)
     twist = cfg.commands["twist"]
-    twist.ranges.lin_vel_x, twist.ranges.lin_vel_y, twist.ranges.ang_vel_z = cmd_x or COMMAND_LIN_X, COMMAND_LIN_Y, COMMAND_ANG_Z
+    twist.ranges.lin_vel_x = cmd_x or COMMAND_LIN_X
+    twist.ranges.lin_vel_y = cmd_y or COMMAND_LIN_Y
+    twist.ranges.ang_vel_z = cmd_z or COMMAND_ANG_Z
+    if turn_frac is not None:
+        twist.rel_turn_in_place_envs = turn_frac
+    if strafe_frac > 0.0 or back_frac > 0.0:
+        cfg.commands["twist"] = OmniVelocityCommandCfg(
+            **vars(twist), rel_pure_strafe_envs=strafe_frac, rel_pure_back_envs=back_frac
+        )
 
     # ---- observations: 42, base_ang_vel, projected_gravity, joint_pos, joint_vel, actions, command
     for group in ("actor", "critic"):

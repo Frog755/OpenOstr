@@ -122,21 +122,38 @@ def main() -> int:
                    help="weight of a pitch-only upright term, exp(-(trunk pitch / std)^2); 0 = off (microduck's upright stays)")
     p.add_argument("--pitch-std", type=float, default=5.7, help="its std, deg")
     p.add_argument("--lin-weight", type=float, default=None, help="track_linear_velocity's weight (microduck's 2.0 if not given)")
+    p.add_argument("--ang-weight", type=float, default=None, help="track_angular_velocity's weight (microduck's 2.0 if not given)")
     p.add_argument("--progress-weight", type=float, default=0.0,
                    help="weight of v14_env.progress, the linear share of the commanded speed achieved; 0 = off (2026-11-26)")
+    p.add_argument("--yaw-progress-weight", type=float, default=0.0,
+                   help="weight of v14_env.yaw_progress, the linear share of the commanded yaw rate achieved; 0 = off")
     p.add_argument("--cmd-x", type=float, nargs=2, metavar=("LO", "HI"), default=None,
                    help="the forward speed command's range, m/s; default v14_env.COMMAND_LIN_X (-0.3, 0.3)")
+    p.add_argument("--cmd-y", type=float, nargs=2, metavar=("LO", "HI"), default=None,
+                   help="the lateral speed command's range, m/s; default v14_env.COMMAND_LIN_Y (-0.2, 0.2)")
+    p.add_argument("--cmd-z", type=float, nargs=2, metavar=("LO", "HI"), default=None,
+                   help="the yaw rate command's range, rad/s; default v14_env.COMMAND_ANG_Z (-1.0, 1.0)")
+    p.add_argument("--turn-frac", type=float, default=None,
+                   help="share of active envs commanded to turn in place (vx=vy=0, |wz| large); default microduck 0.15")
+    p.add_argument("--strafe-frac", type=float, default=0.0,
+                   help="share of active envs commanded to strafe sideways only (vx=wz=0, |vy| large)")
+    p.add_argument("--back-frac", type=float, default=0.0,
+                   help="share of active envs commanded to walk backward only (vy=wz=0, vx < 0)")
+    p.add_argument("--hip-roll-std", type=float, default=None,
+                   help="pose reward's walking std for hip_roll (microduck default 0.05 rad; raise e.g. 0.20 for lateral strafing)")
+    p.add_argument("--bend-pitch", type=float, nargs=2, metavar=("LO_DEG", "HI_DEG"), default=None,
+                   help="bend task: target trunk pitch range in deg (+ nose down, default -14..+37)")
     p.add_argument("--delay", type=float, nargs=2, metavar=("LO", "HI"), default=None,
                    help="the link delay range, s, before each joint's delay_extra; default the CPU config's 0.020 0.036")
     p.add_argument("--device", default=None)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--save-interval", type=int, default=100)
-    p.add_argument("--task", default="walk", choices=("walk", "sitstand", "velstand", "toprone"),
-                   help="sitstand: microduck's sit <-> stand task on v14 (v14_sitstand_env); its curricula start at 0. "
+    p.add_argument("--task", default="walk", choices=("walk", "sitstand", "velstand", "toprone", "bend"),
+                   help="sitstand: microduck's sit <-> stand task on v14 (v14_sitstand_env); bend: closed-loop trunk pitch / crouch / neck control (v17_bend_env). "
                         "--init there takes only the actor (a walking policy's balance), the critic starts fresh behind --critic-warmup")
     p.add_argument("--sit-pose", default="folded", choices=("folded", "forward"),
                    help="sitstand: the SIT keyframe, folded legs (trunk upright) or microduck's legs forward (leans back ~22 deg on v14)")
-    p.add_argument("--scratch", action="store_true", help="sitstand only: a fresh actor and critic (microduck trains it so)")
+    p.add_argument("--scratch", action="store_true", help="sitstand / bend: a fresh actor and critic")
     p.add_argument("--clamp-targets", action="store_true",
                    help="clamp position targets to the firmware's drive range (joint range x 0.95), as the robot does, and penalise "
                         "the unclamped excess (v14_env.clamp_targets)")
@@ -160,14 +177,14 @@ def main() -> int:
     p.add_argument("--stand-com", type=float, nargs=2, metavar=("WEIGHT", "STD_MM"),
                    help="reward for the whole robot's CoM over the middle of the soles (fore-aft) at standing commands only (2026-12-05)")
     a = p.parse_args()
-    if a.scratch and a.task != "sitstand":
-        p.error("--scratch is for --task sitstand")
+    if a.scratch and a.task not in ("sitstand", "bend"):
+        p.error("--scratch is for --task sitstand or bend")
     if a.pose_surgery and not ((a.init or a.resume) and a.default_pose):
         p.error("--pose-surgery needs --init or --resume, and --default-pose")
     if a.output_scale is not None and not ((a.init or a.resume) and math.isfinite(a.output_scale) and 0.0 < a.output_scale <= 2.0):
         p.error("--output-scale needs --init or --resume and a factor in (0, 2]")
     if sum(map(bool, (a.onnx, a.init, a.resume, a.scratch))) != 1:
-        p.error("give one of --onnx, --init, --resume" + (", --scratch" if a.task == "sitstand" else ""))
+        p.error("give one of --onnx, --init, --resume" + (", --scratch" if a.task in ("sitstand", "bend") else ""))
     if a.task == "sitstand" and a.onnx:
         p.error("--task sitstand starts from --scratch, --init (actor only) or --resume")
     if min(a.envs, a.iterations, a.save_interval) <= 0:
@@ -201,12 +218,22 @@ def main() -> int:
         p.error("--trunk-mass-scale needs 0 < LO <= HI")
     if a.ramp_prone > 1.0:
         p.error("--ramp-prone is a share, at most 1")
-    for option in ("lin_weight", "progress_weight"):
+    for option in ("lin_weight", "ang_weight", "progress_weight", "yaw_progress_weight"):
         value = getattr(a, option)
         if value is not None and not (math.isfinite(value) and value >= 0.0):
             p.error(f"--{option.replace('_', '-')} must be a nonnegative number")
-    if a.cmd_x is not None and not (all(map(math.isfinite, a.cmd_x)) and a.cmd_x[0] < a.cmd_x[1]):
-        p.error("--cmd-x must be a finite range with LO < HI")
+    for option in ("cmd_x", "cmd_y", "cmd_z", "bend_pitch"):
+        bounds = getattr(a, option)
+        if bounds is not None and not (all(map(math.isfinite, bounds)) and bounds[0] < bounds[1]):
+            p.error(f"--{option.replace('_', '-')} must be a finite range with LO < HI")
+    if a.hip_roll_std is not None and not (math.isfinite(a.hip_roll_std) and a.hip_roll_std > 0.0):
+        p.error("--hip-roll-std must be positive")
+    for option in ("turn_frac", "strafe_frac", "back_frac"):
+        val = getattr(a, option)
+        if val is not None and not (math.isfinite(val) and 0.0 <= val <= 1.0):
+            p.error(f"--{option.replace('_', '-')} must be in [0, 1]")
+    if (a.turn_frac or 0.0) + a.strafe_frac + a.back_frac > 1.0:
+        p.error("--turn-frac + --strafe-frac + --back-frac must be <= 1.0")
     if not (math.isfinite(a.excess_weight) and a.excess_weight >= 0.0):
         p.error("--excess-weight must be a nonnegative number")
     if a.rise_weight is not None and (a.task != "sitstand" or not (math.isfinite(a.rise_weight) and a.rise_weight >= 0.0)):
@@ -255,6 +282,14 @@ def main() -> int:
     elif a.task == "toprone":
         import v16_toprone_env
         cfg = v16_toprone_env.make_toprone_env_cfg(with_play_joints=not a.no_play, plant=pl, **body)
+    elif a.task == "bend":
+        import v17_bend_env
+        cfg = v17_bend_env.make_v17_bend_env_cfg(
+            with_play_joints=not a.no_play,
+            plant=pl,
+            pitch_range=tuple(map(math.radians, a.bend_pitch)) if a.bend_pitch else None,
+            **body,
+        )
     elif a.task == "sitstand":
         import v14_sitstand_env
         cfg = v14_sitstand_env.make_v14_sitstand_env_cfg(with_play_joints=not a.no_play, plant=pl, sit_pose=a.sit_pose)
@@ -269,8 +304,13 @@ def main() -> int:
                                        gyro_split=a.gyro_split, anchor=a.anchor, anchor_weight=a.anchor_weight,
                                        anchor_steps=a.iterations * rl.num_steps_per_env,
                                        pitch_weight=a.pitch_weight, pitch_std=math.radians(a.pitch_std),
-                                       lin_weight=a.lin_weight, progress_weight=a.progress_weight,
-                                       cmd_x=tuple(a.cmd_x) if a.cmd_x else None, **body)
+                                       lin_weight=a.lin_weight, ang_weight=a.ang_weight,
+                                       progress_weight=a.progress_weight, yaw_progress_weight=a.yaw_progress_weight,
+                                       cmd_x=tuple(a.cmd_x) if a.cmd_x else None,
+                                       cmd_y=tuple(a.cmd_y) if a.cmd_y else None,
+                                       cmd_z=tuple(a.cmd_z) if a.cmd_z else None,
+                                       turn_frac=a.turn_frac, strafe_frac=a.strafe_frac, back_frac=a.back_frac,
+                                       hip_roll_std=a.hip_roll_std, **body)
     if a.encoder_bias_deg is not None:
         if "encoder_bias" not in cfg.events:
             p.error(f"--encoder-bias-deg: the {a.task} task has no encoder_bias event")
@@ -320,7 +360,7 @@ def main() -> int:
             self.alg_desired_kl = self.alg.desired_kl
             self.updates = 0
             self.warmup = ((a.resume_critic_warmup or 0) if a.resume else 0 if a.scratch
-                           else a.critic_warmup if (a.onnx or a.init_critic_warmup or a.task in ("sitstand", "velstand", "toprone")) else 0)
+                           else a.critic_warmup if (a.onnx or a.init_critic_warmup or a.task in ("sitstand", "velstand", "toprone", "bend")) else 0)
             self.alg.train_mode = self.start_training
             self.alg.update = self.update
 
@@ -417,7 +457,7 @@ def main() -> int:
             print(f"[md_ft] pose surgery: {Path(a.init).parent.name}'s pose -> --default-pose, max shift "
                   f"{max(abs(src[j] - pl.pose[j]) for j in warm_start.JOINTS):.3f} rad", flush=True)
         runner.alg.actor.load_state_dict(actor_sd, strict=True)
-        if a.task in ("sitstand", "velstand", "toprone"):   # another task's critic values the wrong rewards
+        if a.task in ("sitstand", "velstand", "toprone", "bend"):   # another task's critic values the wrong rewards
             print(f"[md_ft] actor from {a.init}, critic fresh behind {a.critic_warmup} warm-up iterations", flush=True)
         else:
             runner.alg.critic.load_state_dict(loaded["critic_state_dict"], strict=True)
@@ -425,7 +465,7 @@ def main() -> int:
             runner.alg.actor.distribution.std_param.fill_(a.init_std)
         if a.output_scale is not None:
             scale_actor_output(runner, a.output_scale)
-        print(f"[md_ft] actor{'' if a.task in ('sitstand', 'velstand', 'toprone') else ' and critic'} from {a.init}; curricula restart at 0", flush=True)
+        print(f"[md_ft] actor{'' if a.task in ('sitstand', 'velstand', 'toprone', 'bend') else ' and critic'} from {a.init}; curricula restart at 0", flush=True)
     if a.anchor is not None:
         env.unwrapped._v14_anchor_start = env.unwrapped.common_step_counter
     if a.anchor_calibration_steps:
