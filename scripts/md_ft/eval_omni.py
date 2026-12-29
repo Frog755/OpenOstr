@@ -146,6 +146,7 @@ def main() -> int:
     ap.add_argument("policy", help="path to exported policy_*.npz")
     ap.add_argument("--mode", choices=("auto", "omni", "bend"), default="auto")
     ap.add_argument("--ideal", action="store_true", help="disable backlash/springs/gyro noise (default: realistic)")
+    ap.add_argument("--config", default=None, help="override CPU physics YAML config (e.g. configs/robot_v17_planA_11s_p8000.yaml)")
     ap.add_argument("--com-shift-mm", type=float, default=0.0, help="extra fore-aft CoM shift in mm (e.g. -5 or +5)")
     ap.add_argument("--jobs", type=int, default=8)
     a = ap.parse_args()
@@ -153,9 +154,10 @@ def main() -> int:
     meta = E.load_policy(a.policy).meta
     task = meta.get("task", "walk")
     mode = ("bend" if task == "bend" else "omni") if a.mode == "auto" else a.mode
-    plant_tuple = (float(meta.get("kp_scale", 1.0)), meta.get("config", E.OLD_CONFIG), meta.get("default_pose"))
+    cfg_path = a.config or meta.get("config", E.OLD_CONFIG)
+    plant_tuple = (float(meta.get("kp_scale", 1.0)), cfg_path, meta.get("default_pose"))
     play_mode = not a.ideal
-    tag = f"{'REALISTIC' if play_mode else 'IDEAL'} | CoM_shift={a.com_shift_mm:+.1f} mm | {meta.get('config')}"
+    tag = f"{'REALISTIC' if play_mode else 'IDEAL'} | CoM_shift={a.com_shift_mm:+.1f} mm | {cfg_path}"
     print(f"=== {a.policy} ({mode}) | {tag} ===")
 
     with ProcessPoolExecutor(max_workers=a.jobs) as ex:

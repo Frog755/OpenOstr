@@ -334,13 +334,22 @@ def progress(env, command_name: str = "twist", min_speed: float = 0.05,
 
 def yaw_progress(env, command_name: str = "twist", min_ang: float = 0.15,
                  asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
-    """Linear share of commanded yaw rate achieved in the commanded direction, clipped to [-1, 1]; 0 for small |wz| commands."""
+    """Symmetric yaw-rate tracking progress clipped to [-1, 1]: peaks at +1 when wz == cmd_z, penalizes overshoot as well as undershoot."""
     asset = env.scene[asset_cfg.name]
     cmd_z = env.command_manager.get_command(command_name)[:, 2]
     wz = asset.data.root_link_ang_vel_b[:, 2]
-    sign = torch.sign(cmd_z)
-    share = torch.clamp((wz * sign) / torch.clamp(cmd_z.abs(), min=min_ang), -1.0, 1.0)
-    return torch.where(cmd_z.abs() > min_ang, share, torch.zeros_like(share))
+    denom = torch.clamp(cmd_z.abs(), min=0.35)
+    score = torch.clamp(1.0 - (wz - cmd_z).abs() / denom, -1.0, 1.0)
+    return torch.where(cmd_z.abs() > min_ang, score, torch.zeros_like(score))
+
+
+def straight_yaw_penalty(env, command_name: str = "twist", min_ang: float = 0.05,
+                         asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
+    """Penalize unwanted yaw drift (wz^2, capped) when cmd_z is near zero (straight walking, backing, pure strafing)."""
+    asset = env.scene[asset_cfg.name]
+    cmd_z = env.command_manager.get_command(command_name)[:, 2]
+    wz = asset.data.root_link_ang_vel_b[:, 2]
+    return torch.where(cmd_z.abs() < min_ang, torch.clamp(wz.square(), max=4.0), torch.zeros_like(wz))
 
 
 class OmniVelocityCommand(microduck_mdp.VelocityCommandCommandOnly):
@@ -464,6 +473,7 @@ def make_v14_env_cfg(play: bool = False, with_play_joints: bool = True, air_min:
                      anchor_steps: int = 1, pitch_weight: float = 0.0, pitch_std: float = 0.1,
                      lin_weight: float | None = None, ang_weight: float | None = None,
                      progress_weight: float = 0.0, yaw_progress_weight: float = 0.0,
+                     straight_yaw_weight: float = 0.0,
                      cmd_x: tuple[float, float] | None = None, cmd_y: tuple[float, float] | None = None,
                      cmd_z: tuple[float, float] | None = None, turn_frac: float | None = None,
                      strafe_frac: float = 0.0, back_frac: float = 0.0, hip_roll_std: float | None = None,
@@ -511,6 +521,8 @@ def make_v14_env_cfg(play: bool = False, with_play_joints: bool = True, air_min:
         r["progress"] = RewardTermCfg(func=progress, weight=progress_weight, params={"command_name": "twist"})
     if yaw_progress_weight > 0.0:
         r["yaw_progress"] = RewardTermCfg(func=yaw_progress, weight=yaw_progress_weight, params={"command_name": "twist"})
+    if straight_yaw_weight > 0.0:
+        r["straight_yaw"] = RewardTermCfg(func=straight_yaw_penalty, weight=-straight_yaw_weight, params={"command_name": "twist"})
     r["air_time"].weight = air_weight
     r["air_time"].params["threshold_min"] = air_min
     if air_max is not None:

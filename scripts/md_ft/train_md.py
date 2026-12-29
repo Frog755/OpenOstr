@@ -76,7 +76,7 @@ def main() -> int:
     p.add_argument("--resume", help="a model_N.pt of this same recipe: everything goes on from it, curricula included")
     p.add_argument("--collapse-action-rate", action="store_true", help="action_rate at its final -1.0 from the start, not -0.1 -> -1 over 1500 iterations")
     p.add_argument("--no-play", action="store_true", help="no looseness in the model")
-    p.add_argument("--plant", default="measured", choices=("measured", "measured16", "fit", "v16", "v16_16", "v17"),
+    p.add_argument("--plant", default="measured", choices=("measured", "measured16", "fit", "v16", "v16_16", "v17", "v17_planA", "v17_planA_11s"),
                    help="measured: the CPU env's configs/robot_v14_md_p8000.yaml (2026-11-10); measured16: the same at P 16000 "
                         "(configs/robot_v14_md_p16000.yaml, kp x2); fit: md_v14_p5's plant; v16: robot v16 (heavier head), "
                         "configs/robot_v16_md_p8000.yaml; v16_16: v16 at P 16000 (configs/robot_v16_md_p16000.yaml, kp x2); "
@@ -126,7 +126,9 @@ def main() -> int:
     p.add_argument("--progress-weight", type=float, default=0.0,
                    help="weight of v14_env.progress, the linear share of the commanded speed achieved; 0 = off (2026-11-26)")
     p.add_argument("--yaw-progress-weight", type=float, default=0.0,
-                   help="weight of v14_env.yaw_progress, the linear share of the commanded yaw rate achieved; 0 = off")
+                   help="weight of v14_env.yaw_progress, symmetric yaw-rate tracking progress; 0 = off")
+    p.add_argument("--straight-yaw-weight", type=float, default=0.0,
+                   help="weight of v14_env.straight_yaw_penalty, penalizing wz^2 when |cmd_z| < 0.05; 0 = off")
     p.add_argument("--cmd-x", type=float, nargs=2, metavar=("LO", "HI"), default=None,
                    help="the forward speed command's range, m/s; default v14_env.COMMAND_LIN_X (-0.3, 0.3)")
     p.add_argument("--cmd-y", type=float, nargs=2, metavar=("LO", "HI"), default=None,
@@ -218,7 +220,7 @@ def main() -> int:
         p.error("--trunk-mass-scale needs 0 < LO <= HI")
     if a.ramp_prone > 1.0:
         p.error("--ramp-prone is a share, at most 1")
-    for option in ("lin_weight", "ang_weight", "progress_weight", "yaw_progress_weight"):
+    for option in ("lin_weight", "ang_weight", "progress_weight", "yaw_progress_weight", "straight_yaw_weight"):
         value = getattr(a, option)
         if value is not None and not (math.isfinite(value) and value >= 0.0):
             p.error(f"--{option.replace('_', '-')} must be a nonnegative number")
@@ -306,6 +308,7 @@ def main() -> int:
                                        pitch_weight=a.pitch_weight, pitch_std=math.radians(a.pitch_std),
                                        lin_weight=a.lin_weight, ang_weight=a.ang_weight,
                                        progress_weight=a.progress_weight, yaw_progress_weight=a.yaw_progress_weight,
+                                       straight_yaw_weight=a.straight_yaw_weight,
                                        cmd_x=tuple(a.cmd_x) if a.cmd_x else None,
                                        cmd_y=tuple(a.cmd_y) if a.cmd_y else None,
                                        cmd_z=tuple(a.cmd_z) if a.cmd_z else None,

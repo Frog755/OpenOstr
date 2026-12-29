@@ -47,7 +47,10 @@ MEASURED = {"measured": (RUN_CFG, SERVO_GAINS), "measured16": ("configs/robot_v1
             "v16_16": ("configs/robot_v16_md_p16000.yaml", {**SERVO_GAINS, "p": 16000}),
             # robot v17 (2026-12-10): v16 with the controller board v1 in the CAD and the trunk shell gone, models/robot_v17_flat; v16's
             # servos and structure at P 8000; total mass and CoM assumed until weighed (the config's header).
-            "v17": ("configs/robot_v17_md_p8000.yaml", SERVO_GAINS)}
+            "v17": ("configs/robot_v17_md_p8000.yaml", SERVO_GAINS),
+            # v17 Plan A (modular boards, no trunk shell: ~469 g with 15 servos, or ~433 g with 11 active servos)
+            "v17_planA": ("configs/robot_v17_planA_p8000.yaml", SERVO_GAINS),
+            "v17_planA_11s": ("configs/robot_v17_planA_11s_p8000.yaml", SERVO_GAINS)}
 
 # The crouch (ostrbot.gait.ReferenceGait, height_offset 8 mm: hip to ankle 85 % of the leg, knee bent 61 deg; microduck's
 # stand 85 %, 57 deg). Hip roll 0: the real soles are flat there (microduck needs its +-0.087 for the same reason; the old
