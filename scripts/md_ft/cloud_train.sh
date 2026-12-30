@@ -8,6 +8,10 @@
 #   bash scripts/md_ft/cloud_train.sh omni1
 #   bash scripts/md_ft/cloud_train.sh omni2
 #   bash scripts/md_ft/cloud_train.sh bend1
+#   bash scripts/md_ft/cloud_train.sh v3_all       # v3 omni walk + bend on v17_planA_11s
+#   bash scripts/md_ft/cloud_train.sh v3_toprone   # Policy C: ground-roll (fallen -> prone) on v17_planA_11s
+#   bash scripts/md_ft/cloud_train.sh v3_getup     # Policy B: prone -> standing get-up on v17_planA_11s
+#   bash scripts/md_ft/cloud_train.sh v3_recover   # Both Policy C + Policy B on v17_planA_11s
 #   bash scripts/md_ft/cloud_train.sh all
 set -euo pipefail
 
@@ -211,6 +215,84 @@ run_v3_bend_planA11() {
     "$PY" scripts/md_ft/export_md.py "$OUT3/v3_bend_planA11/model_399.pt"
 }
 
+run_v3_toprone_planA11() {
+    echo "=== [v3] Policy C (toprone): ground-roll fallen -> prone on v17_planA_11s (433 g, 11 servos, v17_c0 pose) ==="
+    local OUT3="runs/v17_planA11_v3"
+    mkdir -p "$OUT3"
+    "$PY" scripts/md_ft/train_md.py v3_toprone_planA11 \
+        --out "$OUT3" \
+        --task toprone \
+        --init policies/v16_c1/policy_1499.npz \
+        --pose-surgery \
+        --plant v17_planA_11s \
+        --default-pose configs/poses/v17_c0.json \
+        --roll-start-deg 180 \
+        --envs 4096 \
+        --iterations 600 \
+        --critic-warmup 30 \
+        --init-std 0.20 \
+        --entropy 0.004 \
+        --clamp-targets \
+        --excess-weight 1.0 \
+        --encoder-bias-deg 1.0 \
+        --trunk-mass-scale 0.85 1.15 \
+        --head-mass 78 102 \
+        --head-com 5.0 \
+        --lateral-scale 0.4 4.0 \
+        --struct-scale hip_pitch 0.7 4.0 \
+        --torque-scale 0.65 1.05 \
+        --backdrive-weight 0.5 \
+        --limit-weight 0.3 \
+        --error-weight 0.2 \
+        --delay 0.02 0.05 \
+        --seed 42 | tee "$OUT3/v3_toprone_planA11.log"
+    "$PY" scripts/md_ft/export_md.py "$OUT3/v3_toprone_planA11/model_599.pt"
+}
+
+run_v3_getup_planA11() {
+    echo "=== [v3] Policy B (velstand/getup): prone -> standing on v17_planA_11s (433 g, 11 servos, v17_c0 pose) ==="
+    local OUT3="runs/v17_planA11_v3"
+    mkdir -p "$OUT3"
+    "$PY" scripts/md_ft/train_md.py v3_getup_planA11 \
+        --out "$OUT3" \
+        --task velstand \
+        --init policies/v16_qb1/policy_1599.npz \
+        --pose-surgery \
+        --plant v17_planA_11s \
+        --default-pose configs/poses/v17_c0.json \
+        --envs 4096 \
+        --iterations 600 \
+        --critic-warmup 30 \
+        --init-std 0.12 \
+        --entropy 0.002 \
+        --prone-weight 0.7 \
+        --ramp-prone 0.4 \
+        --air-min 0.08 \
+        --air-weight 3.0 \
+        --lin-var 0.05 \
+        --ang-var 0.5 \
+        --lin-weight 2.0 \
+        --progress-weight 3.0 \
+        --pitch-weight 1.0 \
+        --pitch-std 5.7 \
+        --cmd-x -0.1 0.3 \
+        --clamp-targets \
+        --excess-weight 1.0 \
+        --encoder-bias-deg 1.0 \
+        --trunk-mass-scale 0.85 1.15 \
+        --head-mass 78 102 \
+        --head-com 5.0 \
+        --lateral-scale 0.4 4.0 \
+        --struct-scale hip_pitch 0.7 4.0 \
+        --torque-scale 0.6 1.0 \
+        --backdrive-weight 1.0 \
+        --limit-weight 0.5 \
+        --error-weight 0.3 \
+        --delay 0.02 0.05 \
+        --seed 42 | tee "$OUT3/v3_getup_planA11.log"
+    "$PY" scripts/md_ft/export_md.py "$OUT3/v3_getup_planA11/model_599.pt"
+}
+
 mkdir -p "$OUT"
 case "$STAGE" in
     omni1)      run_omni1 ;;
@@ -218,7 +300,10 @@ case "$STAGE" in
     bend1)      run_bend1 ;;
     v3_omni)    run_v3_planA11 ;;
     v3_bend)    run_v3_bend_planA11 ;;
+    v3_toprone) run_v3_toprone_planA11 ;;
+    v3_getup)   run_v3_getup_planA11 ;;
+    v3_recover) run_v3_toprone_planA11 && run_v3_getup_planA11 ;;
     v3_all)     run_v3_planA11 && run_v3_bend_planA11 ;;
     all)        run_omni1 && run_omni2 && run_bend1 ;;
-    *)          echo "Usage: $0 {omni1|omni2|bend1|v3_omni|v3_bend|v3_all|all}" >&2; exit 2 ;;
+    *)          echo "Usage: $0 {omni1|omni2|bend1|v3_omni|v3_bend|v3_toprone|v3_getup|v3_recover|v3_all|all}" >&2; exit 2 ;;
 esac

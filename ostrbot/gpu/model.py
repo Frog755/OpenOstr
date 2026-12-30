@@ -110,5 +110,8 @@ def gpu_model_dir(model_dir: str | Path, maxhullvert: int = 64, floor: str = "pl
             path.write_text(text)
     link = out / "assets"
     if not link.exists():
-        link.symlink_to((src / "assets").resolve(), target_is_directory=True)
+        try:
+            link.symlink_to((src / "assets").resolve(), target_is_directory=True)
+        except FileExistsError:
+            pass
     return out

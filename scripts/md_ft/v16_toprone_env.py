@@ -142,8 +142,10 @@ def joint_torque_l2(env, asset_name: str = "robot") -> torch.Tensor:
     return env.scene[asset_name].data.actuator_force.square().sum(dim=1)
 
 
-def make_toprone_env_cfg(play: bool = False, with_play_joints: bool = True, plant="v16", **kw):
-    """kw: make_v14_env_cfg's body options (neck_std, head_mass, head_com)."""
+def make_toprone_env_cfg(play: bool = False, with_play_joints: bool = True, plant="v16",
+                         roll_start_deg: float | None = None, **kw):
+    """kw: make_v14_env_cfg's body options (neck_std, head_mass, head_com).
+    roll_start_deg: optional initial roll_max (deg) overriding ROLL_STAGES[0][1] (e.g. 180.0 when warm-starting from v16_c1)."""
     pl = v14_robot.as_plant(plant)
     cfg = VS.make_v14_velstand_env_cfg(play=play, with_play_joints=with_play_joints, plant=pl, **kw)
     cfg.episode_length_s = EPISODE_S
@@ -153,10 +155,11 @@ def make_toprone_env_cfg(play: bool = False, with_play_joints: bool = True, plan
     tw.ranges.lin_vel_x = tw.ranges.lin_vel_y = tw.ranges.ang_vel_z = (0.0, 0.0)
 
     # ---- events: our fallen starts instead of velstand's mix; no pushes
+    stages = ROLL_STAGES if roll_start_deg is None else tuple((it, max(float(roll_start_deg), deg)) for it, deg in ROLL_STAGES)
     e = cfg.events
     for name in ("random_prone_init", "topple_push", "push_robot", "reset_tilt_on_soles"):
         e.pop(name, None)
-    e["reset_fallen"] = EventTermCfg(func=reset_fallen, mode="reset", params={"roll_max": math.radians(ROLL_STAGES[0][1])})
+    e["reset_fallen"] = EventTermCfg(func=reset_fallen, mode="reset", params={"roll_max": math.radians(stages[0][1])})
 
     # ---- rewards
     neck_std = kw.get("neck_std", 0.5)
@@ -176,5 +179,5 @@ def make_toprone_env_cfg(play: bool = False, with_play_joints: bool = True, plan
     # ---- curricula: only the roll range (velstand's refer to terms that are gone)
     cfg.curriculum = {"roll_range": CurriculumTermCfg(func=microduck_mdp.event_param_curriculum, params={
         "event_name": "reset_fallen",
-        "param_stages": [{"step": it * 24, "params": {"roll_max": math.radians(deg)}} for it, deg in ROLL_STAGES]})}
+        "param_stages": [{"step": it * 24, "params": {"roll_max": math.radians(deg)}} for it, deg in stages]})}
     return cfg

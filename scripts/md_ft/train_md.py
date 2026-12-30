@@ -53,7 +53,7 @@ def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("tag")
     p.add_argument("--onnx", help="microduck's policy to start from")
-    p.add_argument("--init", help="a model_N.pt of ours to start from instead")
+    p.add_argument("--init", help="a model_N.pt checkpoint or exported policy_N.npz to start from instead")
     p.add_argument("--out", default=str(REPO / "runs" / "md_v14"))
     p.add_argument("--envs", type=int, default=4096)
     p.add_argument("--iterations", type=int, default=2000)
@@ -145,6 +145,8 @@ def main() -> int:
                    help="pose reward's walking std for hip_roll (microduck default 0.05 rad; raise e.g. 0.20 for lateral strafing)")
     p.add_argument("--bend-pitch", type=float, nargs=2, metavar=("LO_DEG", "HI_DEG"), default=None,
                    help="bend task: target trunk pitch range in deg (+ nose down, default -14..+37)")
+    p.add_argument("--roll-start-deg", type=float, default=None,
+                   help="toprone task: initial roll_max in deg (default 110..180 curriculum; pass 180 when warm-starting from v16_c1)")
     p.add_argument("--delay", type=float, nargs=2, metavar=("LO", "HI"), default=None,
                    help="the link delay range, s, before each joint's delay_extra; default the CPU config's 0.020 0.036")
     p.add_argument("--device", default=None)
@@ -155,7 +157,7 @@ def main() -> int:
                         "--init there takes only the actor (a walking policy's balance), the critic starts fresh behind --critic-warmup")
     p.add_argument("--sit-pose", default="folded", choices=("folded", "forward"),
                    help="sitstand: the SIT keyframe, folded legs (trunk upright) or microduck's legs forward (leans back ~22 deg on v14)")
-    p.add_argument("--scratch", action="store_true", help="sitstand / bend: a fresh actor and critic")
+    p.add_argument("--scratch", action="store_true", help="sitstand / bend / toprone / velstand: a fresh actor and critic")
     p.add_argument("--clamp-targets", action="store_true",
                    help="clamp position targets to the firmware's drive range (joint range x 0.95), as the robot does, and penalise "
                         "the unclamped excess (v14_env.clamp_targets)")
@@ -179,8 +181,8 @@ def main() -> int:
     p.add_argument("--stand-com", type=float, nargs=2, metavar=("WEIGHT", "STD_MM"),
                    help="reward for the whole robot's CoM over the middle of the soles (fore-aft) at standing commands only (2026-12-05)")
     a = p.parse_args()
-    if a.scratch and a.task not in ("sitstand", "bend"):
-        p.error("--scratch is for --task sitstand or bend")
+    if a.scratch and a.task not in ("sitstand", "bend", "toprone", "velstand"):
+        p.error("--scratch is for --task sitstand, bend, toprone or velstand")
     if a.pose_surgery and not ((a.init or a.resume) and a.default_pose):
         p.error("--pose-surgery needs --init or --resume, and --default-pose")
     if a.output_scale is not None and not ((a.init or a.resume) and math.isfinite(a.output_scale) and 0.0 < a.output_scale <= 2.0):
@@ -248,6 +250,8 @@ def main() -> int:
         p.error("--air-max must be a finite number above --air-min")
     if a.foot_height is not None and not (math.isfinite(a.foot_height) and a.foot_height > 0.0):
         p.error("--foot-height must be a positive number, m")
+    if a.roll_start_deg is not None and (a.task != "toprone" or not (math.isfinite(a.roll_start_deg) and 45.0 <= a.roll_start_deg <= 180.0)):
+        p.error("--roll-start-deg must be in [45, 180] and for --task toprone")
     if (a.air_max is not None or a.foot_height is not None) and a.task not in ("walk", "velstand"):
         p.error("--air-max and --foot-height are for --task walk or velstand")
 
@@ -283,7 +287,8 @@ def main() -> int:
                                                          prone_weight=a.prone_weight, **body)
     elif a.task == "toprone":
         import v16_toprone_env
-        cfg = v16_toprone_env.make_toprone_env_cfg(with_play_joints=not a.no_play, plant=pl, **body)
+        cfg = v16_toprone_env.make_toprone_env_cfg(with_play_joints=not a.no_play, plant=pl,
+                                                   roll_start_deg=a.roll_start_deg, **body)
     elif a.task == "bend":
         import v17_bend_env
         cfg = v17_bend_env.make_v17_bend_env_cfg(
@@ -362,8 +367,9 @@ def main() -> int:
             self.alg_train_mode = self.alg.train_mode
             self.alg_desired_kl = self.alg.desired_kl
             self.updates = 0
+            init_is_npz = bool(a.init and str(a.init).endswith(".npz"))
             self.warmup = ((a.resume_critic_warmup or 0) if a.resume else 0 if a.scratch
-                           else a.critic_warmup if (a.onnx or a.init_critic_warmup or a.task in ("sitstand", "velstand", "toprone", "bend")) else 0)
+                           else a.critic_warmup if (a.onnx or init_is_npz or a.init_critic_warmup or a.task in ("sitstand", "velstand", "toprone", "bend")) else 0)
             self.alg.train_mode = self.start_training
             self.alg.update = self.update
 
@@ -452,15 +458,21 @@ def main() -> int:
     elif a.scratch:
         print(f"[md_ft] {a.task} from scratch, std {a.init_std}", flush=True)
     else:
-        loaded = torch.load(a.init, map_location=device, weights_only=False)
-        actor_sd = loaded["actor_state_dict"]
+        init_path = Path(a.init)
+        init_is_npz = init_path.suffix == ".npz"
+        if init_is_npz:
+            actor_sd = {k: v.to(device) for k, v in warm_start.npz_actor_state_dict(init_path, a.init_std).items()}
+            loaded = None
+        else:
+            loaded = torch.load(init_path, map_location=device, weights_only=False)
+            actor_sd = loaded["actor_state_dict"]
         if a.pose_surgery:
-            src = source_pose(Path(a.init))
+            src = source_pose(init_path)
             actor_sd = warm_start.pose_surgery(actor_sd, [src[j] for j in warm_start.JOINTS], [pl.pose[j] for j in warm_start.JOINTS])
-            print(f"[md_ft] pose surgery: {Path(a.init).parent.name}'s pose -> --default-pose, max shift "
+            print(f"[md_ft] pose surgery: {init_path.parent.name}'s pose -> --default-pose, max shift "
                   f"{max(abs(src[j] - pl.pose[j]) for j in warm_start.JOINTS):.3f} rad", flush=True)
         runner.alg.actor.load_state_dict(actor_sd, strict=True)
-        if a.task in ("sitstand", "velstand", "toprone", "bend"):   # another task's critic values the wrong rewards
+        if init_is_npz or a.task in ("sitstand", "velstand", "toprone", "bend"):   # another task's or exported .npz actor: critic starts fresh
             print(f"[md_ft] actor from {a.init}, critic fresh behind {a.critic_warmup} warm-up iterations", flush=True)
         else:
             runner.alg.critic.load_state_dict(loaded["critic_state_dict"], strict=True)
@@ -468,7 +480,7 @@ def main() -> int:
             runner.alg.actor.distribution.std_param.fill_(a.init_std)
         if a.output_scale is not None:
             scale_actor_output(runner, a.output_scale)
-        print(f"[md_ft] actor{'' if a.task in ('sitstand', 'velstand', 'toprone', 'bend') else ' and critic'} from {a.init}; curricula restart at 0", flush=True)
+        print(f"[md_ft] actor{'' if (init_is_npz or a.task in ('sitstand', 'velstand', 'toprone', 'bend')) else ' and critic'} from {a.init}; curricula restart at 0", flush=True)
     if a.anchor is not None:
         env.unwrapped._v14_anchor_start = env.unwrapped.common_step_counter
     if a.anchor_calibration_steps:
@@ -498,8 +510,13 @@ def read_pose(path: Path) -> dict[str, float]:
 
 
 def source_pose(pt: Path) -> dict[str, float]:
-    """The default pose a checkpoint was trained with: its run's meta.json, else v14's."""
+    """The default pose a checkpoint (.pt) or exported policy (.npz) was trained with: npz meta, meta.json, else v14's."""
     import v14_robot
+    import warm_start
+    if pt.suffix == ".npz":
+        pose = warm_start.npz_default_pose(pt)
+        if pose is not None:
+            return pose
     meta = pt.parent / "meta.json"
     if meta.exists():
         m = json.loads(meta.read_text())

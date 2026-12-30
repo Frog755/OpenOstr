@@ -130,6 +130,40 @@ def actor_state_dict(onnx_path: Path, init_std: float):
     return sd
 
 
+def npz_default_pose(npz_path: Path) -> dict[str, float] | None:
+    """Return {joint: rad} default_pose stored in an exported policy_*.npz, if present."""
+    import json
+    d = np.load(Path(npz_path), allow_pickle=True)
+    if "meta" not in d:
+        return None
+    meta = json.loads(str(d["meta"]))
+    pose = meta.get("default_pose")
+    joints = meta.get("joints", JOINTS)
+    if pose is None:
+        return None
+    return {str(j): float(v) for j, v in zip(joints, pose, strict=True)}
+
+
+def npz_actor_state_dict(npz_path: Path, init_std: float):
+    """Load an exported policy_*.npz (e.g. policies/v16_c1/policy_1499.npz) into an rsl_rl actor state_dict."""
+    import torch
+    d = np.load(Path(npz_path), allow_pickle=True)
+    sd = {}
+    for k in ("obs_normalizer._mean", "obs_normalizer._std",
+              "mlp.0.weight", "mlp.0.bias", "mlp.2.weight", "mlp.2.bias",
+              "mlp.4.weight", "mlp.4.bias", "mlp.6.weight", "mlp.6.bias"):
+        if k not in d:
+            raise KeyError(f"{npz_path}: missing tensor {k!r}")
+        sd[k] = torch.as_tensor(d[k], dtype=torch.float32)
+    sd["obs_normalizer._var"] = (
+        torch.as_tensor(d["obs_normalizer._var"], dtype=torch.float32)
+        if "obs_normalizer._var" in d else sd["obs_normalizer._std"].square()
+    )
+    sd["obs_normalizer.count"] = torch.tensor(NORMALIZER_COUNT, dtype=torch.long)
+    sd["distribution.std_param"] = torch.full((len(JOINTS),), float(init_std))
+    return sd
+
+
 def check(onnx_path: Path, n: int = 256, seed: int = 0) -> float:
     """Largest difference between this actor and the ONNX on random observations, rad."""
     import onnxruntime as ort

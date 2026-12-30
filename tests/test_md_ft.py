@@ -714,3 +714,63 @@ def test_output_scale_scales_the_whole_action_and_is_refused_out_of_range():
     r = subprocess.run([sys.executable, str(REPO / "scripts" / "md_ft" / "train_md.py"), "t", "--onnx", "x.onnx", "--output-scale", "0.5"],
                        capture_output=True, text=True, cwd=REPO)
     assert r.returncode == 2 and "--output-scale" in r.stderr
+
+
+def test_npz_warm_start_and_pose_surgery():
+    """Exported policy_*.npz can warm-start rsl_rl via warm_start.npz_actor_state_dict + pose_surgery with exact target preservation."""
+    import torch
+    npz = REPO / "policies" / "v16_c1" / "policy_1499.npz"
+    sd = warm_start.npz_actor_state_dict(npz, init_std=0.2)
+    pose = warm_start.npz_default_pose(npz)
+    assert pose is not None and set(pose) == set(warm_start.JOINTS)
+    pol = MdPolicy(npz)
+    rng = np.random.default_rng(7)
+    obs = rng.normal(0.0, 0.5, (8, OBS_DIM))
+    arr = {k: v.numpy().astype(np.float64) for k, v in sd.items() if k.startswith(("mlp.", "obs_normalizer._"))}
+    for row in obs:
+        assert np.allclose(warm_start.forward(arr, row[None])[0], pol(row), atol=1e-5)
+
+    # Pose surgery to v17_c0 preserves joint targets at step 0
+    new_pose = json.loads((REPO / "configs" / "poses" / "v17_c0.json").read_text())
+    old_vec = np.array([pose[j] for j in warm_start.JOINTS])
+    new_vec = np.array([new_pose[j] for j in warm_start.JOINTS])
+    sd2 = warm_start.pose_surgery(sd, old_vec, new_vec)
+    arr2 = {k: v.numpy().astype(np.float64) for k, v in sd2.items() if k.startswith(("mlp.", "obs_normalizer._"))}
+    q = old_vec + rng.normal(0.0, 0.1, 11)
+    last = rng.normal(0.0, 0.2, 11)
+    o_old = np.concatenate([rng.normal(0, 0.5, 6), q - old_vec, rng.normal(0, 0.5, 11), last, [0.0, 0.0, 0.0]])
+    o_new = o_old.copy()
+    o_new[warm_start.OBS_JOINT_POS] = q - new_vec
+    o_new[warm_start.OBS_LAST_ACTION] = last - (new_vec - old_vec)
+    assert np.allclose(old_vec + warm_start.forward(arr, o_old[None])[0],
+                       new_vec + warm_start.forward(arr2, o_new[None])[0], atol=1e-5)
+    assert train_md_refuses("--roll-start-deg", "180")
+    r = subprocess.run([sys.executable, str(REPO / "scripts" / "md_ft" / "train_md.py"), "t", "--task", "toprone",
+                        "--scratch", "--roll-start-deg", "200"], capture_output=True, text=True, cwd=REPO)
+    assert r.returncode == 2 and "--roll-start-deg" in r.stderr
+
+
+def test_cpu_sit_collisions_attach_all_links_including_head_shell():
+    """body.sit_collisions in walk_env attaches all 6 link collision shapes including welded head meshes."""
+    from ostrbot.walk_env import load_scene
+    cfg = yaml.safe_load((REPO / "configs" / "robot_v17_planA_11s_p8000.yaml").read_text())
+    cfg["actuator"].pop("backlash", None)
+    cfg["actuator"].pop("structure", None)
+    m_plain = load_scene(REPO / cfg["model_dir"] / "scene.xml", cfg)
+    assert not any("sit_collision" in m_plain.geom(i).name for i in range(m_plain.ngeom))
+
+    cfg["body"]["sit_collisions"] = True
+    m_sit = load_scene(REPO / cfg["model_dir"] / "scene.xml", cfg)
+    sit_names = {m_sit.geom(i).name for i in range(m_sit.ngeom) if "sit_collision" in m_sit.geom(i).name}
+    assert sit_names == {
+        "trunk_sit_collision", "neck_sit_collision",
+        "left_thigh_sit_collision", "right_thigh_sit_collision",
+        "left_shank_sit_collision", "right_shank_sit_collision",
+    }
+    d = mujoco.MjData(m_sit)
+    d.qpos[:7] = [0, 0, 0.2, 1, 0, 0, 0]
+    for k, v in v14_robot.DEFAULT_POSE.items():
+        d.qpos[m_sit.joint(k).qposadr[0]] = v
+    mujoco.mj_forward(m_sit, d)
+    # Head shell welded to neck sits ~90 mm above trunk origin (~0.29 m when trunk is at 0.20 m)
+    assert d.geom_xpos[m_sit.geom("neck_sit_collision").id, 2] > 0.28

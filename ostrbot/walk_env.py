@@ -74,7 +74,8 @@ def load_scene(scene: Path, cfg: dict) -> mujoco.MjModel:
     half = cfg.get("sim", {}).get("terrain_half_size")
     bl = backlash_cfg(cfg)
     st = structure_cfg(cfg)
-    if not half and not bl and not st:
+    sit = bool(cfg.get("body", {}).get("sit_collisions", False))
+    if not half and not bl and not st and not sit:
         m = mujoco.MjModel.from_xml_path(str(scene))
     else:
         spec = mujoco.MjSpec.from_file(str(scene))
@@ -85,6 +86,8 @@ def load_scene(scene: Path, cfg: dict) -> mujoco.MjModel:
             hf.size = [float(half), float(half), hf.size[2], hf.size[3]]
             hf.nrow = hf.ncol = n
             hf.userdata = [0.0] * (n * n)
+        if sit:
+            add_sit_collisions(spec, scene.parent)
         if bl:
             add_backlash(spec, bl)
         if st:
@@ -94,6 +97,111 @@ def load_scene(scene: Path, cfg: dict) -> mujoco.MjModel:
     if measured:
         apply_measured_body(m, measured)
     return m
+
+
+_SIT_COLLISION_CACHE: dict[str, dict] = {}
+_SIT_HULL_VERTS = 48
+_SIT_BODIES_V14 = {
+    "trunk": "aabb", "neck": "aabb",
+    "left_thigh": "obb", "right_thigh": "obb",
+    "left_shank": "obb", "right_shank": "obb",
+}
+_SIT_BODIES_V16 = {**_SIT_BODIES_V14, "trunk": "hull", "neck": "hull"}
+
+
+def _sit_collision_shapes(model_dir: Path) -> dict:
+    """Floor-only collision shapes for trunk/neck/thighs/shanks, matching scripts/md_ft/v14_robot.sit_boxes.
+
+    Collects visual mesh vertices across every body welded to each moving link (via body_weldid + forward
+    kinematics), so it is invariant to MuJoCo's fusestatic version differences across 3.2 and 3.3+.
+    """
+    resolved = Path(model_dir).resolve()
+    key = str(resolved)
+    if key in _SIT_COLLISION_CACHE:
+        return _SIT_COLLISION_CACHE[key]
+    m = mujoco.MjModel.from_xml_path(str(resolved / "robot.xml"))
+    d = mujoco.MjData(m)
+    mujoco.mj_kinematics(m, d)
+    kinds = _SIT_BODIES_V14 if resolved.name.startswith("robot_v14_flat") else _SIT_BODIES_V16
+    out = {}
+    for name, kind in kinds.items():
+        b = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, name)
+        if b < 0:
+            continue
+        members = set(np.flatnonzero(m.body_weldid == m.body_weldid[b]).tolist())
+        Rb = d.xmat[b].reshape(3, 3)
+        pb = d.xpos[b]
+        verts = []
+        for g in range(m.ngeom):
+            if int(m.geom_bodyid[g]) not in members or m.geom_type[g] != mujoco.mjtGeom.mjGEOM_MESH:
+                continue
+            Rg = d.geom_xmat[g].reshape(3, 3)
+            pg = d.geom_xpos[g]
+            a, n = int(m.mesh_vertadr[m.geom_dataid[g]]), int(m.mesh_vertnum[m.geom_dataid[g]])
+            v_world = m.mesh_vert[a:a + n] @ Rg.T + pg
+            verts.append((v_world - pb) @ Rb)
+        if not verts:
+            continue
+        V = np.vstack(verts)
+        if kind == "hull":
+            hspec = mujoco.MjSpec()
+            hm = hspec.add_mesh(name="h", uservert=V.astype(np.float64).ravel().tolist())
+            hm.maxhullvert = _SIT_HULL_VERTS
+            hspec.worldbody.add_body(name="b").add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname="h")
+            hm_m = hspec.compile()
+            g_arr = hm_m.mesh_graph[hm_m.mesh_graphadr[0]:]
+            nv = int(g_arr[0])
+            ids = g_arr[2 + nv:2 + 2 * nv].astype(int)
+            a0 = int(hm_m.mesh_vertadr[0])
+            R0 = np.zeros(9)
+            mujoco.mju_quat2Mat(R0, hm_m.geom_quat[0])
+            hv = hm_m.mesh_vert[a0 + ids] @ R0.reshape(3, 3).T + hm_m.geom_pos[0]
+            out[name] = ("hull", hv)
+            continue
+        if kind == "aabb":
+            axes = np.eye(3)
+        else:
+            _, _, vt = np.linalg.svd(V - V.mean(0), full_matrices=False)
+            axes = vt.T if np.linalg.det(vt.T) > 0 else vt.T * np.array([1.0, 1.0, -1.0])
+        P = V @ axes
+        lo, hi = P.min(0), P.max(0)
+        quat = np.zeros(4)
+        mujoco.mju_mat2Quat(quat, axes.flatten())
+        out[name] = (axes @ ((lo + hi) / 2), quat, (hi - lo) / 2)
+    _SIT_COLLISION_CACHE[key] = out
+    return out
+
+
+def add_sit_collisions(spec: mujoco.MjSpec, model_dir: Path) -> None:
+    """Attach floor-only collision geoms to trunk, neck/head, thighs, and shanks for fallen/recovery CPU eval."""
+    bodies = {b.name: b for b in spec.bodies}
+    for name, shape in _sit_collision_shapes(model_dir).items():
+        if name not in bodies:
+            continue
+        body = bodies[name]
+        if isinstance(shape[0], str):
+            mesh = spec.add_mesh(name=f"{name}_sit_hull", uservert=shape[1].astype(np.float64).ravel().tolist())
+            mesh.maxhullvert = _SIT_HULL_VERTS
+            body.add_geom(
+                name=f"{name}_sit_collision",
+                type=mujoco.mjtGeom.mjGEOM_MESH,
+                meshname=f"{name}_sit_hull",
+                contype=0,
+                conaffinity=1,
+                group=3,
+            )
+        else:
+            pos, quat, size = shape
+            body.add_geom(
+                name=f"{name}_sit_collision",
+                type=mujoco.mjtGeom.mjGEOM_BOX,
+                pos=pos,
+                quat=quat,
+                size=size,
+                contype=0,
+                conaffinity=1,
+                group=3,
+            )
 
 
 def structure_cfg(cfg: dict) -> dict | None:
